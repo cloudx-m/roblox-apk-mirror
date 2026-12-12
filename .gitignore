@@ -1,0 +1,8 @@
+dist/
+*.apk
+*.xapk
+*.apks
+__pycache__/
+
+_lab/
+_pkcs7.der
