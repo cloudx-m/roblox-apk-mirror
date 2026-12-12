@@ -69,15 +69,15 @@ def log(msg: str = "") -> None:
     print(msg, flush=True)
 
 
-def u16(b: bytes, off: int) -> int:
+def u16(b: bytes, off: int = 0) -> int:
     return struct.unpack_from("<H", b, off)[0]
 
 
-def u32(b: bytes, off: int) -> int:
+def u32(b: bytes, off: int = 0) -> int:
     return struct.unpack_from("<I", b, off)[0]
 
 
-def u64(b: bytes, off: int) -> int:
+def u64(b: bytes, off: int = 0) -> int:
     return struct.unpack_from("<Q", b, off)[0]
 
 
@@ -234,11 +234,18 @@ def apkpure_parse_index(body: bytes) -> list[dict]:
             vcode = int(digits)
             break
         end = markers[idx + 1][0] if idx + 1 < len(markers) else n
+        record = body[colon + 1 : end]
+        sig_sha1 = None
+        if record and record[0] == 40 and len(record) >= 41:
+            candidate = record[1:41]
+            if all(c in b"0123456789abcdefABCDEF" for c in candidate):
+                sig_sha1 = candidate.decode("ascii").lower()
         records.append(
             {
                 "version_name": name,
                 "version_code": vcode,
-                "urls": scan_record_urls(body[colon + 1 : end]),
+                "sig_sha1": sig_sha1,
+                "urls": scan_record_urls(record),
             }
         )
     return records
@@ -305,30 +312,34 @@ def apkpure_api() -> tuple[list[dict], bytes | None]:
     if status == 200 and body:
         records = apkpure_parse_index(body)
         log(f"  parsed {len(records)} version records")
-        for r in records[:6]:
+        for r in records[:8]:
             log(
-                f"    {r['version_name']} (code {r['version_code']}) -> "
-                f"{[t for t, _ in r['urls']]}"
+                f"    {r['version_name']} (code {r['version_code']}) "
+                f"sig={r['sig_sha1']} -> {[t for t, _ in r['urls']]}"
             )
         if records:
-            # newest first; take the newest record that actually carries a URL
+            newest = records[0]["version_name"]
+            log(f"  newest version: {newest}")
+            # The index holds several records per version (one per ABI variant /
+            # artifact kind). Collect every URL belonging to the newest version.
             for r in records:
-                if r["urls"]:
-                    for t, u in r["urls"]:
-                        candidates.append(
-                            {
-                                "type": "xapk" if t == "XAPK" else "apk",
-                                "url": u,
-                                "source": "apkpure",
-                                "declared_version": r["version_name"],
-                                "declared_version_code": r["version_code"],
-                            }
-                        )
-                    break
+                if r["version_name"] != newest:
+                    continue
+                for t, u in r["urls"]:
+                    candidates.append(
+                        {
+                            "type": "xapk" if t == "XAPK" else "apk",
+                            "url": u,
+                            "source": "apkpure",
+                            "declared_version": r["version_name"],
+                            "declared_version_code": r["version_code"],
+                            "declared_sig_sha1": r["sig_sha1"],
+                        }
+                    )
         if not candidates:
             # Last-ditch: the response lists versions newest-first, so the first
             # download URL anywhere in the body belongs to the newest version.
-            log("  record scan found no URL, falling back to whole-body URL scan")
+            log("  no URL for newest version, falling back to whole-body URL scan")
             for t, u in scan_record_urls(body):
                 candidates.append(
                     {
@@ -343,20 +354,22 @@ def apkpure_api() -> tuple[list[dict], bytes | None]:
 
 
 def apkpure_direct() -> list[dict]:
-    """APKPure's public download buttons hit these static endpoints."""
+    """APKPure's public download buttons hit these static endpoints.
+
+    `/b/<KIND>/<pkg>?version=latest` redirects to the real CDN object; without
+    the query it redirects to the apkpure.com homepage, so it is not used.
+    """
     out = []
     for kind, typ in (("APK", "apk"), ("XAPK", "xapk")):
-        for qs in ("?version=latest", ""):
-            url = f"https://d.apkpure.com/b/{kind}/{PKG}{qs}"
-            out.append(
-                {
-                    "type": typ,
-                    "url": url,
-                    "source": "apkpure",
-                    "declared_version": None,
-                    "declared_version_code": None,
-                }
-            )
+        out.append(
+            {
+                "type": typ,
+                "url": f"https://d.apkpure.com/b/{kind}/{PKG}?version=latest",
+                "source": "apkpure",
+                "declared_version": None,
+                "declared_version_code": None,
+            }
+        )
     return out
 
 
@@ -763,7 +776,12 @@ def find_tool(name: str) -> str | None:
 def certificate_report(apk_path: str) -> dict:
     """Return {certs:[{sha256, subject, issuer, scheme}], primary, pinned}."""
     certs: list[dict] = []
-    for scheme, ders in apk_signing_block_certs(apk_path):
+    try:
+        block_certs = apk_signing_block_certs(apk_path)
+    except Exception as e:  # noqa: BLE001
+        log(f"  APK Signing Block parse failed: {e}")
+        block_certs = []
+    for scheme, ders in block_certs:
         for i, der in enumerate(ders):
             info = cert_subject(der)
             certs.append(
@@ -793,13 +811,19 @@ def certificate_report(apk_path: str) -> dict:
         certs.append({"scheme": "apksigner", "index": 0, "sha256": external,
                       "subject": None, "issuer": None})
     primary = None
-    for preferred in ("v3.1", "v3", "v2", "v1", "apksigner"):
+    for preferred in ("v3.1", "v3", "v2", "v1"):
         for c in certs:
             if c["scheme"] == preferred:
                 primary = c["sha256"]
                 break
         if primary:
             break
+    # Cross-check against apksigner, the authoritative implementation.
+    if external and (not primary or primary not in PINNED_CERT_SHA256):
+        if primary != external:
+            log(f"  using apksigner's certificate digest {external} "
+                f"(own parse said {primary})")
+        primary = external
     pinned = primary in PINNED_CERT_SHA256 if primary else False
     subject_says_roblox = any(
         c["subject"] and "roblox" in c["subject"].lower() for c in certs
@@ -807,12 +831,27 @@ def certificate_report(apk_path: str) -> dict:
     log("  certificates:")
     for c in certs:
         log(f"    scheme={c['scheme']} sha256={c['sha256']} subject={c['subject']}")
+    log(f"  primary={primary} pinned={pinned} subject_says_roblox={subject_says_roblox}")
     return {
         "certs": certs,
         "primary": primary,
         "pinned": pinned,
         "subject_says_roblox": subject_says_roblox,
     }
+
+
+def aapt_badging(path: str) -> None:
+    """Independent cross-check of package / versionName / versionCode via aapt."""
+    exe = find_tool("aapt")
+    if not exe:
+        return
+    try:
+        r = subprocess.run([exe, "dump", "badging", path], capture_output=True, timeout=300)
+        text = r.stdout.decode("utf-8", "replace")
+        for line in text.splitlines()[:6]:
+            log(f"  aapt: {line[:300]}")
+    except Exception as e:  # noqa: BLE001
+        log(f"  aapt failed: {e}")
 
 
 def verify_against_apksigner(apk_path: str) -> bool:
@@ -936,10 +975,25 @@ def gather_candidates() -> list[dict]:
     return out
 
 
+def sniff_kind(path: str) -> str:
+    """Decide what an artifact really is from its bytes, not from its URL.
+
+    XAPK: a ZIP that contains nested `*.apk` entries.
+    APK:  a ZIP with AndroidManifest.xml and no nested APKs.
+    """
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+    if any(n.lower().endswith(".apk") for n in names):
+        return "xapk"
+    if "AndroidManifest.xml" in names:
+        return "apk"
+    raise RuntimeError("archive is neither an APK nor an XAPK")
+
+
 def try_artifact(cand: dict) -> dict | None:
-    kind = cand["type"]
+    hint = cand["type"]
     log("")
-    log(f"=== candidate type={kind} source={cand['source']}")
+    log(f"=== candidate type={hint} source={cand['source']}")
     log(f"    {cand['url'][:200]}")
     headers = {
         "User-Agent": APKPURE_UA if cand["source"] == "apkpure" else BROWSER_UA,
@@ -950,11 +1004,11 @@ def try_artifact(cand: dict) -> dict | None:
     log(f"    probe: {info}")
     if not info.get("ok"):
         return None
-    dest = os.path.join(DIST, "roblox." + kind)
-    if os.path.exists(dest):
-        os.remove(dest)
+    tmp = os.path.join(DIST, "_candidate.bin")
+    if os.path.exists(tmp):
+        os.remove(tmp)
     try:
-        size = download(cand["url"], dest, headers=headers)
+        size = download(cand["url"], tmp, headers=headers)
     except Exception as e:  # noqa: BLE001
         log(f"    download failed: {e}")
         return None
@@ -962,6 +1016,21 @@ def try_artifact(cand: dict) -> dict | None:
     expect_size = info.get("size")
     if expect_size and size != expect_size:
         log(f"    WARNING size mismatch probe={expect_size} got={size}")
+
+    with open(tmp, "rb") as f:
+        magic = f.read(4)
+    if magic != b"PK\x03\x04":
+        log(f"    rejected: not a ZIP/APK (magic {magic!r})")
+        return None
+    try:
+        kind = sniff_kind(tmp)
+    except Exception as e:  # noqa: BLE001
+        log(f"    rejected: {e}")
+        return None
+    if kind != hint:
+        log(f"    note: content is {kind} although the URL said {hint}")
+    dest = os.path.join(DIST, "roblox." + kind)
+    os.replace(tmp, dest)
 
     try:
         if kind == "apk":
@@ -999,8 +1068,9 @@ def try_artifact(cand: dict) -> dict | None:
         log(f"    rejected: certificate {cert['primary']} is neither pinned nor a "
             f"Roblox-subject certificate -> not the official signature")
         return None
-    if not verify_against_apksigner(dest if kind == "apk" else
-                                   os.path.join(DIST, "_xapk_base.apk")):
+    signed_path = dest if kind == "apk" else os.path.join(DIST, "_xapk_base.apk")
+    aapt_badging(signed_path)
+    if not verify_against_apksigner(signed_path):
         log("    rejected: apksigner verify failed")
         return None
 
@@ -1012,7 +1082,14 @@ def try_artifact(cand: dict) -> dict | None:
     ident["path"] = dest
     ident["type"] = kind
     ident["source"] = cand["source"]
-    log(f"    ACCEPTED {kind} {size} bytes sha256={ident['sha256']}")
+    if kind == "apk":
+        ident["score"] = 3  # universal APK: single-file install, preferred
+    elif "arm64-v8a" in ident.get("abis", []):
+        ident["score"] = 2
+    else:
+        ident["score"] = 1
+    log(f"    ACCEPTED {kind} {size} bytes sha256={ident['sha256']} "
+        f"score={ident['score']}")
     return ident
 
 
@@ -1075,15 +1152,21 @@ def main() -> int:
     for c in cands:
         log(f"  [{c['type']}] {c['source']} {c['url'][:140]}")
 
-    ident = None
+    best: dict | None = None
     for c in cands:
         try:
             ident = try_artifact(c)
         except Exception as e:  # noqa: BLE001
             log(f"  candidate error: {e}")
             ident = None
-        if ident:
+        if not ident:
+            continue
+        if best is None or ident["score"] > best["score"]:
+            best = ident
+        if best["score"] >= 3:
+            log("  universal APK accepted, no need to try further candidates")
             break
+    ident = best
     if not ident:
         log("FATAL: no upstream artifact passed verification")
         return 1
