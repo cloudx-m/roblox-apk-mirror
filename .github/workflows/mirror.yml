@@ -69,8 +69,8 @@ jobs:
             --latest \
             "dist/$ASSET" \
             "latest.json"
-          gh release view "$TAG" --json tagName,isLatest,assets \
-            --jq '.tagName, .isLatest, (.assets[] | "\(.name) \(.size) \(.state)")'
+          gh release view "$TAG" --json tagName,isDraft,isPrerelease,url,assets \
+            --jq '.url, .isDraft, .isPrerelease, (.assets[] | "\(.name) \(.size) \(.state)")'
 
       - name: Commit latest.json to the default branch
         run: |
