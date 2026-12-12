@@ -41,22 +41,35 @@ both fingerprints are legitimate Roblox certificates.
 
 ## Downloading from mainland China (measured 2026-12-12)
 
-`github.com` itself is blocked, but GitHub's asset CDN is not. In order of
-measured throughput on a mainland connection:
+The stable URL the client should use is
 
-| route | works | throughput |
+```
+https://github.com/cloudx-m/roblox-apk-mirror/releases/latest/download/<asset>
+```
+
+Measured from a mainland-China connection; all routes below returned the same
+bytes (cross-checked with SHA-256 against GitHub's own stored asset digest):
+
+| route | small files (manifest) | 242 MB APK (ranged) |
 |---|---|---|
-| `https://api.github.com/repos/<repo>/releases/assets/<asset-id>` with `Accept: application/octet-stream` (302 → `release-assets.githubusercontent.com`) | yes, HTTP 206 + `Accept-Ranges` | ~24 KB/s |
-| `https://gh-proxy.org/<github.com url>` | yes, small files | ~6.5 KB/s on the 242 MB asset |
-| `https://gh-proxy.com/<github.com url>` | yes, small files (manifest) | stalls on the 242 MB asset |
-| `https://ghfast.top/`, `https://gh.llkk.cc/`, `https://ghproxy.net/`, `https://gh.zwy.one/` | no | TCP connect timeout |
-| `https://ghp.ci/`, `https://ghproxy.cc/`, `https://gh-proxy.top/`, `https://github.moeyy.xyz/`, `https://hub.gitmirror.com/` | no | DNS does not resolve |
-| `https://gh.api.99988866.xyz/` | no | TLS handshake rejected |
+| `https://github.com/…/releases/latest/download/<asset>` (direct, no proxy) | 200, byte-identical | 206, `PK\x03\x04`, ~24 KB/s |
+| `https://api.github.com/repos/<repo>/releases/assets/<id>` + `Accept: application/octet-stream` | 200, byte-identical | 206, `PK\x03\x04`, ~22 KB/s |
+| `https://gh-proxy.org/<github url>` | 200, byte-identical | 206, `PK\x03\x04`, ~6.5 KB/s |
+| `https://gh-proxy.com/<github url>` | 200 earlier, later timed out | 206 then reset (~1.8 KB/s) |
+| `https://gh-proxy.net/<github url>` | 200 but a JS-challenge HTML page — unusable by a plain HTTP client | — |
+| `https://ghfast.top/`, `https://gh.llkk.cc/`, `https://ghproxy.net/`, `https://gh.zwy.one/` | TCP connect timeout | — |
+| `https://ghp.ci/`, `https://ghproxy.cc/`, `https://gh-proxy.top/`, `https://github.moeyy.xyz/`, `https://hub.gitmirror.com/` | DNS does not resolve | — |
+| `https://gh.api.99988866.xyz/` | TLS handshake rejected | — |
 
-Get the current asset id from `https://api.github.com/repos/cloudx-m/roblox-apk-mirror/releases/latest`
-(the id changes whenever the release is replaced), then request the asset URL with
-`Accept: application/octet-stream` and follow the redirect. No token is needed for
-this public repo; anonymous API calls are limited to 60 per hour.
+Note that `github.com` was directly reachable during this test even though it is
+normally blocked; the client should still keep proxy fallbacks. Range requests
+(`Range: bytes=…`) are supported by all working routes, so a resumable downloader
+is worthwhile — large-asset throughput from this network is only tens of KB/s.
+
+The asset id in the API route changes whenever the release is replaced, so fetch
+`https://api.github.com/repos/cloudx-m/roblox-apk-mirror/releases/latest` first.
+No token is needed for this public repo; anonymous API calls are limited to 60
+per hour.
 
 ## Maintenance notes
 
