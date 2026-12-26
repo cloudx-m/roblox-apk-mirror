@@ -67,25 +67,23 @@ The stable URL the client should use is
 https://github.com/cloudx-m/roblox-apk-mirror/releases/latest/download/<asset>
 ```
 
-Single-connection 2 MB range from a mainland-China line (the app uses 8 parallel
-connections through the fastest route):
+Single-connection 2 MB range from a mainland-China line, using a **browser User-Agent**
+(Cloudflare-fronted proxies reject non-browser agents with 403/challenge):
 
 | route (`<prefix>` + `https://github.com/…`) | result |
 |---|---|
-| `https://ghproxy.monkeyray.net/` | 206, **~303 KB/s** — best route |
-| `https://gh.h233.eu.org/` | 206, ~127 KB/s — fallback |
-| `https://ghproxy.net/` | 206, ~10 KB/s — last resort |
-| direct `https://github.com/…` | intermittent (timeouts / resets) |
-| `https://ghproxy.imciel.com/` | HTTP 403 (removed from client list) |
-| `https://gh-proxy.org/`, `https://gh-proxy.com/` | timeouts (removed) |
-| `https://ghfast.top/`, `https://gh.llkk.cc/`, `https://ghproxy.cfd/` | unreachable (removed) |
+| `https://ghproxy.monkeyray.net/` | 206, **~300 KB/s** single, ~1.3 MB/s with 12 connections; answers **429** under sustained load — cool down and switch |
+| `https://ghproxy.imciel.com/` | 206, ~159 KB/s (403 with a non-browser UA) |
+| `https://gh.h233.eu.org/` | 206, ~73–127 KB/s (Cloudflare; 403/challenge without browser UA) |
+| direct `https://github.com/…` | intermittent (timeouts / resets), ~20–45 KB/s when it works |
+| `https://ghproxy.net/` | 206, ~5–10 KB/s — last resort |
+| `https://gh-proxy.org/`, `https://gh-proxy.com/` | manifest works, large ranged transfers stall |
+| `https://ghfast.top/`, `https://gh.llkk.cc/`, `https://ghproxy.cfd/` | unreachable or HTML, not a proxy |
 
-Range requests (`Range: bytes=…`) are supported by all working routes, so the client
-downloads chunks in parallel and resumes after failures. Throughput is dominated by the
-GFW link to GitHub; the proxy matters far more than the asset size.
-
-The asset id in the API route changes whenever the release is replaced, so fetch
-`https://api.github.com/repos/cloudx-m/roblox-apk-mirror/releases/latest` first.
+The client should send `User-Agent: Mozilla/5.0 …` (it does), try routes in the order above,
+treat 429/403 as "route throttled" (skip it for a while, fall back to the next), and use
+`Range: bytes=…` chunks. The asset id in the API route changes whenever the release is replaced,
+so fetch `https://api.github.com/repos/cloudx-m/roblox-apk-mirror/releases/latest` first.
 No token is needed for this public repo; anonymous API calls are limited to 60 per hour.
 
 ## Maintenance notes
