@@ -57,8 +57,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG=$(jq -r .tag dist/release_meta.json)
-          ASSET=$(jq -r .asset dist/release_meta.json)
-          echo "tag=$TAG asset=$ASSET"
+          echo "tag=$TAG"
+          rm -rf dist/upload && mkdir -p dist/upload
+          cp latest.json dist/upload/latest.json
+          for f in dist/roblox.apk dist/roblox.xapk dist/roblox-*.apk dist/roblox-*.xapk; do
+            if [ -e "$f" ]; then cp "$f" dist/upload/; fi
+          done
+          ls -la dist/upload
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists, replacing it"
             gh release delete "$TAG" --yes --cleanup-tag
@@ -67,10 +72,37 @@ jobs:
             --title "Roblox Android $TAG" \
             --notes-file dist/notes.md \
             --latest \
-            "dist/$ASSET" \
-            "latest.json"
+            dist/upload/*
           gh release view "$TAG" --json tagName,isDraft,isPrerelease,url,assets \
             --jq '.url, .isDraft, .isPrerelease, (.assets[] | "\(.name) \(.size) \(.state)")'
+
+      - name: Verify published assets match latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG=$(jq -r .tag dist/release_meta.json)
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            -o dist/published.json
+          python3 - <<'PY'
+          import json
+          m = json.load(open("latest.json"))
+          rel = json.load(open("dist/published.json"))
+          assets = {a["name"]: a for a in rel["assets"]}
+          def check(name, size, sha):
+              a = assets.get(name)
+              assert a, f"missing asset {name}"
+              assert a["size"] == size, f"{name} size {a['size']} != {size}"
+              want = "sha256:" + sha
+              got = a.get("digest")
+              assert got == want, f"{name} digest {got} != {want}"
+          check(m["asset"], m["size"], m["sha256"])
+          for v in m.get("variants", []):
+              check(v["asset"], v["size"], v["sha256"])
+          print("OK: latest.json matches published assets:", sorted(assets))
+          PY
 
       - name: Commit latest.json to the default branch
         run: |
