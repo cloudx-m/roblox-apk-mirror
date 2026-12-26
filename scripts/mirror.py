@@ -33,6 +33,7 @@ import io
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -1029,7 +1030,10 @@ def try_artifact(cand: dict) -> dict | None:
         return None
     if kind != hint:
         log(f"    note: content is {kind} although the URL said {hint}")
-    dest = os.path.join(DIST, "roblox." + kind)
+    # Unique path per accepted candidate: a later candidate must never clobber bytes that were
+    # already accepted into `best` (that bug made latest.json disagree with the uploaded asset).
+    digest = hashlib.sha1(cand["url"].encode("utf-8")).hexdigest()[:10]
+    dest = os.path.join(DIST, f"_accepted_{digest}.{kind}")
     os.replace(tmp, dest)
 
     try:
@@ -1122,6 +1126,15 @@ def write_notes(meta: dict, ident: dict) -> None:
         f"| source | `{ident['source']}` |",
         f"| publishedAt | `{meta['publishedAt']}` |",
         "",
+        "## Variants (pick by device ABI)",
+        "",
+        "| abi | type | asset | size | sha256 |",
+        "|---|---|---|---|---|",
+        *[
+            f"| `{v['abi']}` | `{v['type']}` | `{v['asset']}` | {v['size']} | `{v['sha256']}` |"
+            for v in meta.get("variants", [])
+        ],
+        "",
         "SHA-256 is over the exact asset bytes. certSha256 is the SHA-256 of the "
         "DER leaf certificate of the APK signing block.",
         "",
@@ -1134,6 +1147,42 @@ def write_notes(meta: dict, ident: dict) -> None:
     ]
     with open(os.path.join(DIST, "notes.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def abi_key(ident: dict) -> str:
+    """Which device ABI a candidate is built for (universal APK -> 'universal')."""
+    abis = ident.get("abis") or []
+    for abi in ("arm64-v8a", "armeabi-v7a", "x86_64", "x86"):
+        if abi in abis:
+            return abi
+    return "universal"
+
+
+def stage_variant(ident: dict, asset_name: str) -> dict:
+    """Copy an accepted candidate to dist/<asset_name> and re-derive size/sha256 from the copy.
+
+    Re-deriving from the staged bytes is what guarantees latest.json describes exactly what gets
+    uploaded, even if something later touches dist/.
+    """
+    src = ident["path"]
+    dst = os.path.join(DIST, asset_name)
+    if os.path.abspath(src) != os.path.abspath(dst):
+        shutil.copyfile(src, dst)
+    h = hashlib.sha256()
+    with open(dst, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    sha = h.hexdigest()
+    size = os.path.getsize(dst)
+    if sha != ident["sha256"] or size != ident["size"]:
+        raise RuntimeError(
+            f"accepted artifact changed while staging {src} -> {dst} "
+            f"(sha {ident['sha256']} -> {sha}, size {ident['size']} -> {size})"
+        )
+    ident["sha256"] = sha
+    ident["size"] = size
+    ident["asset"] = asset_name
+    return ident
 
 
 def main() -> int:
@@ -1153,6 +1202,7 @@ def main() -> int:
         log(f"  [{c['type']}] {c['source']} {c['url'][:140]}")
 
     best: dict | None = None
+    accepted: list[dict] = []
     for c in cands:
         try:
             ident = try_artifact(c)
@@ -1161,6 +1211,8 @@ def main() -> int:
             ident = None
         if not ident:
             continue
+        if not any(a["sha256"] == ident["sha256"] for a in accepted):
+            accepted.append(ident)
         if best is None or ident["score"] > best["score"]:
             best = ident
         if best["score"] >= 3:
@@ -1179,7 +1231,34 @@ def main() -> int:
         log("FATAL: no versionCode in AndroidManifest.xml")
         return 1
 
+    # Stage the primary artifact plus every accepted ABI variant. Top-level fields describe the
+    # primary (used by older clients); `variants` lets the app pick the build matching its ABI.
+    primary_abi = abi_key(ident)
     asset = "roblox.apk" if ident["type"] == "apk" else "roblox.xapk"
+    variants_meta: list[dict] = []
+    seen_abi: set[str] = set()
+    for candidate_ident in [ident] + [a for a in accepted if a is not ident]:
+        abi = abi_key(candidate_ident)
+        if abi in seen_abi:
+            continue
+        if candidate_ident is ident:
+            name = asset
+        else:
+            ext = "apk" if candidate_ident["type"] == "apk" else "xapk"
+            name = f"roblox-{abi}.{ext}"
+        staged = stage_variant(candidate_ident, name)
+        seen_abi.add(abi)
+        variants_meta.append({
+            "abi": abi,
+            "type": staged["type"],
+            "asset": name,
+            "size": int(staged["size"]),
+            "sha256": staged["sha256"],
+        })
+        log(f"  staged abi={abi} asset={name} size={staged['size']} sha256={staged['sha256']}")
+        if candidate_ident is ident:
+            ident = staged
+
     published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
         "schema": 1,
@@ -1193,11 +1272,17 @@ def main() -> int:
         "certSha256": ident["cert"]["primary"],
         "publishedAt": published_at,
         "source": ident["source"],
+        "variants": variants_meta,
     }
     with open(os.path.join(ROOT, "latest.json"), "w", encoding="utf-8") as f:
         f.write(json.dumps(manifest, separators=(",", ":")) + "\n")
     with open(os.path.join(DIST, "release_meta.json"), "w", encoding="utf-8") as f:
-        json.dump({"tag": version_name, "asset": asset, "type": ident["type"]}, f)
+        json.dump({
+            "tag": version_name,
+            "asset": asset,
+            "type": ident["type"],
+            "assets": [v["asset"] for v in variants_meta],
+        }, f)
 
     write_notes(manifest, ident)
 
